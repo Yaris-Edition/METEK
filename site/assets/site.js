@@ -261,9 +261,11 @@
         body: JSON.stringify({ name: name, phone: phone })
       }).then(function (r) {
         if (r.ok) {
-          msg.textContent = "Спасибо! Заявка ушла менеджеру — перезвоним в рабочее время.";
-          msg.classList.add("ok");
-          form.reset();
+          return r.json().then(function (j) {
+            msg.textContent = (j && j.message) || "Спасибо! Заявка сохранена — перезвоним в рабочее время.";
+            msg.classList.add("ok");
+            form.reset();
+          });
         } else if (r.status === 429) {
           msg.textContent = "Слишком много заявок подряд. Позвоните нам напрямую: +7 (862) 291-00-33.";
           msg.classList.add("err");

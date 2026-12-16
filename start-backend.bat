@@ -1,15 +1,16 @@
 @echo off
-rem Бэкенд (форма + /upload): через сайт http://localhost:8080/upload
-rem Пароль/TOTP берутся из backend\config.env; если файла нет — временный логин admin / test без TOTP.
+rem МЕТЭК Сочи: локальный запуск FastAPI. PostgreSQL должен быть запущен.
 cd /d "%~dp0backend"
-if not exist venv (
+if not exist venv\Scripts\python.exe (
+  echo Создаю виртуальное окружение и устанавливаю зависимости...
   python -m venv venv
-  venv\Scripts\pip install -r requirements.txt
+  venv\Scripts\python -m pip install -r requirements.txt
+  if errorlevel 1 (echo Не удалось установить зависимости. & exit /b 1)
 )
 if not exist config.env (
-  set ADMIN_USER=admin
-  for /f "delims=" %%h in ('venv\Scripts\python -c "import bcrypt;print(bcrypt.hashpw(b'test', bcrypt.gensalt()).decode())"') do set ADMIN_PASS_HASH=%%h
+  echo Нет backend\config.env. Скопируйте config.env.example, заполните DATABASE_URL и параметры админки.
+  exit /b 1
 )
 set TRUST_PROXY=0
 set COOKIE_SECURE=0
-venv\Scripts\uvicorn app:app --host 127.0.0.1 --port 8100 --no-server-header
+venv\Scripts\python -m uvicorn app:app --host 127.0.0.1 --port 8100 --no-server-header

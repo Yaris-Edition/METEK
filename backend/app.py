@@ -1,13 +1,16 @@
 """
 МЕТЭК Сочи — бэкенд (FastAPI).
 
-  POST /api/callback   — заявка на обратный звонок → письмо «Заказ на обратный звонок №N»
+  POST /api/callback   — сохраняет заявку в PostgreSQL, затем отправляет email
   GET  /upload         — вход (логин + пароль + TOTP) или страница загрузки прайса
   POST /upload/login   — шаг 1: логин + пароль (bcrypt)
   POST /upload/totp    — шаг 2: код TOTP (Google Authenticator / Яндекс Ключ) → cookie-сессия
   POST /upload/logout
   GET  /upload/list    — версии прайса (нужна сессия)
-  POST /upload/file    — .xlsx/.ods → importer → site/prices.json (битый файл не публикуется)
+  POST /upload/preview — проверка файла без изменения каталога
+  POST /upload/file    — публикация подтверждённого предпросмотра в PostgreSQL
+  POST /upload/restore — восстановление одной из сохранённых версий
+  GET  /upload/orders  — заявки и статусы почты (только администратор)
   GET  /healthz
 
 Конфиг: backend/config.env (см. config.env.example) или переменные окружения.
@@ -40,7 +43,9 @@ from pydantic import BaseModel, field_validator
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from importer import ImportFormatError, parse_price_file, publish
-from sqlalchemy import text
+from sqlalchemy import text, select
+from models import CallbackOrder
+from catalog_service import catalog_as_json
 from sqlalchemy.orm import Session
 from db import get_engine
 from catalog_service import replace_catalog
@@ -109,7 +114,7 @@ if not (ADMIN_USER and ADMIN_PASS_HASH):
 if not ADMIN_TOTP_SECRET:
     log.warning("ADMIN_TOTP_SECRET не задан — вход только по паролю (сгенерируй: admin_tools.py totp)")
 if not (SMTP_HOST and SMTP_USER and SMTP_PASS and MAIL_TO):
-    log.warning("SMTP не настроен — заявки будут только в логе")
+    log.warning("SMTP не настроен — заявки будут сохранены в БД со статусом failed")
 
 app = FastAPI(title="МЕТЭК Сочи", docs_url=None, redoc_url=None, openapi_url=None)
 app.include_router(catalog_router)
@@ -302,25 +307,6 @@ class Callback(BaseModel):
         return p
 
 
-_orders_lock = threading.Lock()
-
-
-def next_order_number() -> int:
-    """Сквозной номер заявки, хранится в data/orders.json, пишется атомарно."""
-    with _orders_lock:
-        n = 0
-        if ORDERS_FILE.exists():
-            try:
-                n = int(json.loads(ORDERS_FILE.read_text()).get("last", 0))
-            except Exception:
-                log.exception("orders.json повреждён — счётчик продолжу с 0")
-        n += 1
-        tmp = ORDERS_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"last": n, "updated": datetime.now().isoformat(timespec="seconds")}))
-        os.replace(tmp, ORDERS_FILE)
-        return n
-
-
 MAIL_TEMPLATE = """Здравствуйте!
 
 На сайте оставлена заявка на обратный звонок №{n}.
@@ -369,14 +355,40 @@ async def callback(data: Callback, request: Request):
         raise HTTPException(429, "Слишком много заявок, попробуйте позже.")
     callback_throttle.hit(ip)
 
-    n = next_order_number()
-    log.info("Заявка №%d: %s / %s (ip %s)", n, data.name, data.phone, ip)
+    # Сначала коммитим заявку в БД: при любой проблеме SMTP она уже не потеряется.
+    try:
+        with Session(get_engine()) as session:
+            with session.begin():
+                order = CallbackOrder(name=data.name, phone=data.phone,
+                    created_at=datetime.now().isoformat(timespec='seconds'), mail_status='pending')
+                session.add(order)
+                session.flush()
+                n = order.id
+    except Exception:
+        log.exception('Не удалось сохранить заявку в БД')
+        raise HTTPException(503, 'Заявка не сохранена. Позвоните нам по телефону.')
+
+    status = 'failed'
+    error_code = 'smtp_not_configured'
     if SMTP_HOST and SMTP_USER and SMTP_PASS and MAIL_TO:
         try:
             await asyncio.to_thread(_send_order_mail, n, data.name, data.phone)
+            status, error_code = 'sent', None
         except Exception:
-            log.exception("SMTP: письмо по заявке №%d не ушло — данные в логе выше", n)
-    return {"ok": True, "number": n}
+            log.exception('SMTP: ошибка отправки заявки №%s', n)
+            error_code = 'smtp_error'
+    try:
+        with Session(get_engine()) as session:
+            with session.begin():
+                saved = session.get(CallbackOrder, n)
+                if saved:
+                    saved.mail_status = status
+                    saved.mail_error = error_code
+    except Exception:
+        log.exception('Не удалось обновить статус отправки заявки №%s; статус pending в БД сохранён', n)
+    return {'ok': True, 'number': n, 'mail_sent': status == 'sent',
+            'message': ('Заявка сохранена и отправлена менеджеру.' if status == 'sent'
+                        else 'Заявка сохранена. Менеджер свяжется с вами; уведомление по почте ожидает обработки.')}
 
 
 # ── файлы прайса ─────────────────────────────────────────────────────────────
@@ -420,7 +432,7 @@ def _zip_sane(path: Path) -> bool:
         with zipfile.ZipFile(path) as z:
             total = 0
             for i in z.infolist():
-                if i.filename.startswith("/") or ".." in i.filename:
+                if i.filename.startswith("/") or "\\" in i.filename or ".." in Path(i.filename).parts:
                     return False
                 total += i.file_size
                 if total > MAX_UNZIPPED_MB * 1024 * 1024:
@@ -429,6 +441,88 @@ def _zip_sane(path: Path) -> bool:
     except zipfile.BadZipFile:
         return False
 
+
+# Превью привязано к действующей admin-сессии и живёт 15 минут.
+# Файлы предпросмотра не считаются опубликованными версиями прайса.
+PREVIEWS = INCOMING / '.previews'
+PREVIEWS.mkdir(parents=True, exist_ok=True)
+_preview_tokens: dict[str, dict] = {}
+_preview_lock = threading.RLock()
+_catalog_write_lock = asyncio.Lock()
+PREVIEW_TTL = 900
+
+
+def _cleanup_previews():
+    now = time.time()
+    with _preview_lock:
+        for token, item in list(_preview_tokens.items()):
+            if item['exp'] <= now:
+                item['path'].unlink(missing_ok=True)
+                _preview_tokens.pop(token, None)
+
+
+def _admin_session_token(request: Request) -> str:
+    _require_session(request)
+    return request.cookies[_cookie_name(request)]
+
+
+def _preview_stats(data: dict) -> dict:
+    items = [i for g in data['groups'] for i in g['items']]
+    return {'categories': len(data['groups']), 'products': len(items),
+            'priced': sum(i['price'] is not None for i in items)}
+
+
+def _preview_comparison(data: dict) -> dict:
+    with Session(get_engine()) as session:
+        current = catalog_as_json(session)
+    old = {(g['slug'], i['name']): i.get('price') for g in current['groups'] for i in g['items']}
+    new = {(g['slug'], i['name']): i.get('price') for g in data['groups'] for i in g['items']}
+    return {'added': len(new.keys() - old.keys()), 'removed': len(old.keys() - new.keys()),
+            'price_changed': sum(old[k] != new[k] for k in old.keys() & new.keys())}
+
+
+def _publish_to_database(data: dict) -> None:
+    with Session(get_engine()) as db_session:
+        with db_session.begin():
+            replace_catalog(db_session, data)
+
+
+def _save_snapshot(data: dict):
+    try:
+        publish(data, PRICES_JSON, BACKUPS)
+    except Exception:
+        log.exception('БД обновлена, но совместимый JSON-снимок не создан')
+
+
+async def _read_price_upload(file: UploadFile) -> tuple[Path, dict, list[str]]:
+    raw_name = Path(file.filename or 'price.xlsx').name
+    if not raw_name.lower().endswith(PRICE_EXT):
+        raise HTTPException(400, 'Ожидается файл .xlsx или .ods')
+    clean = SAFE_NAME_RE.sub('_', raw_name).strip() or 'price.xlsx'
+    if not clean.lower().endswith(PRICE_EXT):
+        raise HTTPException(400, 'Неверное имя файла')
+    limit = MAX_UPLOAD_MB * 1024 * 1024
+    size = 0
+    path = PREVIEWS / (secrets.token_hex(18) + Path(clean).suffix.lower())
+    try:
+        with path.open('wb') as out:
+            while chunk := await file.read(256 * 1024):
+                size += len(chunk)
+                if size > limit:
+                    raise HTTPException(413, f'Файл больше {MAX_UPLOAD_MB} МБ')
+                out.write(chunk)
+        with path.open('rb') as f:
+            if f.read(4) != ZIP_MAGIC or not _zip_sane(path):
+                raise HTTPException(400, 'Файл повреждён или имеет неверный формат')
+        try:
+            data, warns = await asyncio.to_thread(parse_price_file, path)
+        except ImportFormatError:
+            raise HTTPException(400, 'Неверный формат прайса: колонка A — наименование, B — цена; каталог не изменён')
+        data['source'] = clean
+        return path, data, warns
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
 
 # ── страницы /upload ─────────────────────────────────────────────────────────
 _STYLE = """
@@ -492,50 +586,66 @@ TOTP_PAGE = """<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
 
 UPLOAD_PAGE = """<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="robots" content="noindex,nofollow">
-<title>МЕТЭК Сочи — загрузка прайса</title><style>{style}</style></head><body>
-<div class="plate"><a class="back" href="/">← На сайт</a><b>МЕТЭК Сочи</b><span>загрузка прайса</span></div>
+<title>МЕТЭК Сочи — управление прайсом</title><style>{style}</style></head><body>
+<div class="plate"><a class="back" href="/">← На сайт</a><b>МЕТЭК Сочи</b><span>управление каталогом</span></div>
 <div class="card">
- <h1>Загрузить новый прайс</h1>
- <p class="muted">Выберите таблицу с ценами (.xlsx или .ods) и нажмите «Загрузить». Колонка A — наименование, колонка B — цена, группы — строками без цифр.</p>
- <input type="file" id="f" accept=".xlsx,.ods">
- <button id="go">Загрузить прайс</button>
- <p class="msg" id="out" role="status"></p>
- <p class="muted">Хранятся 5 последних версий, старые удаляются автоматически. Одинаковые имена не перезаписываются — добавляется «(1)», «(2)». Цены на сайт публикуются из самого свежего файла.</p>
- <div id="hist"></div>
- <div class="out"><a class="link" href="/">На сайт</a>
- <button class="link" id="exit">Выйти</button></div>
+<h1>Прайс-лист</h1>
+<p class="muted">Шаг 1 — выберите Excel (.xlsx/.ods) и проверьте изменения. Шаг 2 — опубликуйте подтверждённый прайс.</p>
+<label for="f">Файл прайса</label><input type="file" id="f" accept=".xlsx,.ods">
+<button id="preview">Предпросмотр</button><div class="msg" id="out" role="status"></div>
+<div id="review" hidden><h2>Проверка изменений</h2><p id="details" class="muted"></p>
+<button id="publish">Опубликовать после проверки</button></div>
+<h2>Последние версии</h2><p class="muted">Хранятся до 5 опубликованных Excel-файлов. Восстановление требует подтверждения.</p>
+<div id="hist"></div>
+<h2>Заявки клиентов</h2><p class="muted">Доступны только сотруднику после авторизации.</p><div id="orders"></div>
+<div class="out"><a class="link" href="/">На сайт</a><button class="link" id="exit">Выйти</button></div>
 </div>
 <script nonce="{nonce}">
 function esc(s){{return String(s).replace(/[&<>"']/g,function(c){{return{{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}}[c]}})}}
+let previewToken = null;
+const out=document.getElementById('out');
+async function send(url,body){{const r=await fetch(url,{{method:'POST',body,credentials:'same-origin',headers:{{'Origin':location.origin}}}});
+if(r.status===401){{location.reload();throw new Error('Войдите заново')}}
+const j=await r.json();if(!r.ok)throw new Error(typeof j.detail==='string'?j.detail:'Ошибка '+r.status);return j;}}
 async function refresh(){{
-  try{{
-    const r = await fetch('/upload/list',{{credentials:'same-origin'}});
-    if (r.status === 401) {{ location.reload(); return; }}
-    const j = await r.json();
-    document.getElementById('hist').innerHTML =
-      j.files.length ? '<ul>' + j.files.map(f => '<li>' + esc(f) + '</li>').join('') + '</ul>'
-                     : '<p class="muted">Файлов пока нет.</p>';
-  }}catch(e){{}}
+ try{{
+ const r=await fetch('/upload/list',{{credentials:'same-origin'}});if(r.status===401){{location.reload();return}}
+ const j=await r.json(); const h=document.getElementById('hist'); h.replaceChildren();
+ if(!j.versions.length){{h.textContent='Пока нет сохранённых версий.'}}
+ j.versions.forEach(v=>{{const row=document.createElement('p');row.className='muted';
+ row.append(document.createTextNode(v.name+(v.current?' — актуальный':'' )+' '));
+ if(!v.current){{const b=document.createElement('button');b.className='link';b.textContent='Восстановить';
+ b.onclick=async()=>{{if(!confirm('Заменить текущий каталог версией '+v.name+'?'))return;
+ try{{const fd=new FormData();fd.append('name',v.name);const result=await send('/upload/restore',fd);out.textContent=result.message;refresh();}}
+ catch(e){{out.textContent=e.message;out.className='msg err'}}}};row.append(b)}}h.append(row)}});
+ }}catch(e){{document.getElementById('hist').textContent='Ошибка чтения истории.'}}
+ try{{const r=await fetch('/upload/orders',{{credentials:'same-origin'}});if(!r.ok)return;
+ const j=await r.json();const el=document.getElementById('orders');el.replaceChildren();
+ if(!j.orders.length){{el.textContent='Заявок пока нет.';return}}
+ j.orders.forEach(o=>{{const row=document.createElement('p');row.className='muted';
+ row.textContent='#'+o.id+' · '+o.created_at+' · '+o.name+' · '+o.phone+' · '+o.mail_status;
+ el.append(row)}});
+ }}catch(e){{}}
 }}
-document.getElementById('go').onclick = async () => {{
-  const f = document.getElementById('f').files[0];
-  const out = document.getElementById('out');
-  out.className = 'msg';
-  if (!f){{ out.textContent = 'Сначала выберите файл.'; out.className='msg err'; return; }}
-  const fd = new FormData(); fd.append('file', f);
-  out.textContent = 'Загружаем…';
-  try {{
-    const r = await fetch('/upload/file', {{method:'POST', body: fd, credentials:'same-origin'}});
-    if (r.status === 401) {{ location.reload(); return; }}
-    const j = await r.json();
-    if (r.ok) out.textContent = j.message;
-    else {{ out.textContent = (j.detail || ('Ошибка ' + r.status)); out.className='msg err'; }}
-    refresh();
-  }} catch(e){{ out.textContent = 'Сеть недоступна, попробуйте ещё раз.'; out.className='msg err'; }}
+document.getElementById('preview').onclick=async()=>{{const f=document.getElementById('f').files[0];
+ previewToken=null;document.getElementById('review').hidden=true;out.className='msg';
+ if(!f){{out.textContent='Выберите файл';return}}
+ const fd=new FormData();fd.append('file',f);out.textContent='Проверяем…';
+ try{{const j=await send('/upload/preview',fd);previewToken=j.token;
+ document.getElementById('details').textContent='Групп: '+j.stats.categories+', товаров: '+j.stats.products+
+ ', с ценой: '+j.stats.priced+'. Добавлено: '+j.changes.added+', удалено: '+j.changes.removed+
+ ', цен изменено: '+j.changes.price_changed+'. '+(j.warnings.length?'Замечания: '+j.warnings.join('; '):'Замечаний нет.');
+ document.getElementById('review').hidden=false;out.textContent='Предпросмотр готов. Каталог ещё НЕ изменён.';
+ }}catch(e){{out.textContent=e.message;out.className='msg err'}}
 }};
-document.getElementById('exit').onclick = async () => {{
-  await fetch('/upload/logout', {{method:'POST', credentials:'same-origin'}}); location.reload();
+document.getElementById('publish').onclick=async()=>{{if(!previewToken)return;
+ if(!confirm('Опубликовать этот прайс на сайте?'))return;
+ const fd=new FormData();fd.append('token',previewToken);
+ try{{const j=await send('/upload/file',fd);out.className='msg';out.textContent=j.message;
+ previewToken=null;document.getElementById('review').hidden=true;refresh();}}
+ catch(e){{out.textContent=e.message;out.className='msg err'}}
 }};
+document.getElementById('exit').onclick=async()=>{{await fetch('/upload/logout',{{method:'POST',credentials:'same-origin',headers:{{'Origin':location.origin}}}});location.reload()}};
 refresh();
 </script></body></html>"""
 
@@ -657,83 +767,108 @@ async def upload_logout(request: Request):
 async def upload_list(request: Request):
     _require_session(request)
     files = _price_files(INCOMING)
-    latest = latest_price_file()
-    return {"files": [f.name + ("  — актуальный" if latest and f == latest else "") for f in files]}
+    with Session(get_engine()) as session:
+        from catalog_service import get_catalog_info
+        info = get_catalog_info(session)
+        current = info.source if info else ''
+    return {'files': [f.name for f in files],
+            'versions': [{'name': f.name, 'current': f.name == current} for f in files]}
 
 
-@app.post("/upload/file")
-async def upload_file(request: Request, file: UploadFile = File(...)):
+@app.post('/upload/preview')
+async def upload_preview(request: Request, file: UploadFile = File(...)):
     _same_origin(request)
-    _require_session(request)
-    raw_name = Path(file.filename or "price.xlsx").name
-    if not raw_name.lower().endswith(PRICE_EXT):
-        raise HTTPException(400, "Ожидается файл .xlsx или .ods")
-    clean = SAFE_NAME_RE.sub("_", raw_name).strip() or "price.xlsx"
-
-    # читаем кусками с жёстким лимитом — не держим гигабайты в памяти
-    limit = MAX_UPLOAD_MB * 1024 * 1024
-    chunks, size = [], 0
-    while True:
-        chunk = await file.read(256 * 1024)
-        if not chunk:
-            break
-        size += len(chunk)
-        if size > limit:
-            raise HTTPException(413, f"Файл больше {MAX_UPLOAD_MB} МБ")
-        chunks.append(chunk)
-    blob = b"".join(chunks)
-    if not blob.startswith(ZIP_MAGIC):
-        raise HTTPException(400, "Файл не похож на таблицу xlsx/ods")
-
-    dest = unique_name(INCOMING, clean)
-    dest.write_bytes(blob)
-    if not _zip_sane(dest):
-        dest.unlink(missing_ok=True)
-        raise HTTPException(400, "Файл повреждён или подозрительно велик внутри. Цены на сайте не изменены.")
-
+    owner = _admin_session_token(request)
+    _cleanup_previews()
+    path, data, warnings = await _read_price_upload(file)
     try:
-        data, warns = await asyncio.to_thread(parse_price_file, dest)
-    except ImportFormatError as e:
-        dest.unlink(missing_ok=True)
-        log.warning("Импорт отклонён (%s): %s", raw_name, e)
-        raise HTTPException(400, "Неверный формат — следите за форматированием: колонка A — наименование, "
-                                 "колонка B — цена, группы строками без цифр. Цены на сайте не изменены.")
-
-    # Sprint 1: публикация каталога в PostgreSQL — основная точка истины.
-    # Одна транзакция: либо все новые товары, либо старые данные остаются целиком.
-    def _commit_database():
-        with Session(get_engine()) as db_session:
-            with db_session.begin():
-                replace_catalog(db_session, data)
-
-    try:
-        await asyncio.to_thread(_commit_database)
-    except ValueError as e:
-        dest.unlink(missing_ok=True)
-        log.warning("Каталог не прошёл проверку: %s", e)
-        raise HTTPException(400, "Некорректные данные каталога. Прайс не изменён.")
+        comparison = await asyncio.to_thread(_preview_comparison, data)
     except Exception:
-        dest.unlink(missing_ok=True)
-        log.exception("Ошибка сохранения прайса в PostgreSQL")
-        raise HTTPException(503, "Не удалось обновить БД. Прайс не изменён.")
+        path.unlink(missing_ok=True)
+        log.exception('Предпросмотр: БД недоступна')
+        raise HTTPException(503, 'Каталог временно недоступен')
+    token = secrets.token_urlsafe(32)
+    with _preview_lock:
+        _preview_tokens[token] = {'owner': owner, 'path': path, 'data': data,
+                                  'warnings': warnings, 'exp': time.time()+PREVIEW_TTL}
+    return {'token': token, 'stats': _preview_stats(data), 'changes': comparison,
+            'warnings': warnings}
 
-    # Совместимый JSON-снимок для старых интеграций, НЕ источник каталога.
-    # БД уже обновлена: сбой снимка не отменяет успешный SQL-коммит.
-    snapshot_warning = ""
-    try:
-        await asyncio.to_thread(publish, data, PRICES_JSON, BACKUPS)
-    except Exception:
-        log.exception("Каталог в PostgreSQL обновлён, но prices.json не записан")
-        snapshot_warning = "\nВнимание: JSON-снимок не обновился, каталог в БД актуален."
-    removed = cleanup_old(INCOMING)
-    n_items = sum(len(g["items"]) for g in data["groups"])
-    n_priced = sum(1 for g in data["groups"] for it in g["items"] if it["price"])
-    log.info("Прайс опубликован из %s: %d поз., %d с ценой; удалено: %s; замечания: %s",
-             dest.name, n_items, n_priced, removed or "нет", warns or "нет")
-    warn_note = ("\nЗамечания: " + "; ".join(warns)) if warns else ""
-    return JSONResponse({"message": f"Файл принят: {dest.name} ({len(blob)//1024} КБ).\n"
-                                    f"Опубликовано на сайт: {len(data['groups'])} групп, {n_items} позиций "
-                                    f"({n_priced} с ценой, остальные — «уточняйте у менеджера»).{warn_note}{snapshot_warning}"})
+
+@app.post('/upload/file')
+async def upload_file(request: Request, token: str = Form(...)):
+    """Публикация только ранее проверенного файла; preview не меняет каталог."""
+    _same_origin(request)
+    owner = _admin_session_token(request)
+    async with _catalog_write_lock:
+        with _preview_lock:
+            item = _preview_tokens.get(token)
+            if not item or item['owner'] != owner or item['exp'] < time.time():
+                raise HTTPException(400, 'Предпросмотр истёк. Проверьте файл заново.')
+            _preview_tokens.pop(token)
+        path = item['path']
+        data = item['data']
+        filename = str(data['source'])
+        target = unique_name(INCOMING, filename)
+        # Архивируем валидированный файл до SQL-коммита, чтобы SOURCE в БД
+        # всегда совпадал с реальным именем сохранённой версии.
+        try:
+            path.replace(target)
+        except OSError:
+            log.exception('Не удалось сохранить версию прайса')
+            raise HTTPException(503, 'Не удалось сохранить файл. Каталог не изменён.')
+        data['source'] = target.name
+        try:
+            await asyncio.to_thread(_publish_to_database, data)
+        except ValueError:
+            target.unlink(missing_ok=True)
+            log.warning('Публикация отклонена: неверный каталог')
+            raise HTTPException(400, 'Некорректный прайс, каталог не изменён')
+        except Exception:
+            target.unlink(missing_ok=True)
+            log.exception('Публикация: ошибка записи БД')
+            raise HTTPException(503, 'Не удалось обновить БД. Каталог не изменён.')
+        cleanup_old(INCOMING)
+        await asyncio.to_thread(_save_snapshot, data)
+        n=sum(len(g['items']) for g in data['groups'])
+        log.info('Прайс опубликован: %s (%s позиций)', target.name, n)
+        return {'ok': True, 'message': f'Опубликовано: {target.name}; групп: {len(data["groups"])}, позиций: {n}.'}
+
+
+@app.post('/upload/restore')
+async def upload_restore(request: Request, name: str = Form(...)):
+    _same_origin(request)
+    _admin_session_token(request)
+    async with _catalog_write_lock:
+        available = {p.name: p for p in _price_files(INCOMING)}
+        path = available.get(name)
+        if not path or not path.is_file() or path.is_symlink():
+            raise HTTPException(404, 'Сохранённая версия не найдена')
+        if not _zip_sane(path):
+            raise HTTPException(400, 'Архив повреждён; каталог не изменён')
+        try:
+            data, warnings = await asyncio.to_thread(parse_price_file, path)
+            data['source'] = path.name
+            await asyncio.to_thread(_publish_to_database, data)
+        except ImportFormatError:
+            raise HTTPException(400, 'Сохранённый файл не прошёл проверку; каталог не изменён')
+        except ValueError:
+            raise HTTPException(400, 'Сохранённые данные некорректны; каталог не изменён')
+        except Exception:
+            log.exception('Ошибка восстановления каталога')
+            raise HTTPException(503, 'Не удалось восстановить БД; каталог не изменён')
+        await asyncio.to_thread(_save_snapshot, data)
+        log.info('Восстановлен прайс %s; замечания: %s', path.name, warnings)
+        return {'ok': True, 'message': f'Восстановлена версия {path.name}. Каталог обновлён.'}
+
+
+@app.get('/upload/orders')
+async def upload_orders(request: Request):
+    _admin_session_token(request)
+    with Session(get_engine()) as session:
+        orders = session.scalars(select(CallbackOrder).order_by(CallbackOrder.id.desc()).limit(100)).all()
+        return {'orders': [{'id': o.id, 'created_at': o.created_at, 'name': o.name,
+                            'phone': o.phone, 'mail_status': o.mail_status} for o in orders]}
 
 
 @app.get("/favicon.ico", include_in_schema=False)
@@ -751,6 +886,8 @@ def healthz():
     try:
         with Session(get_engine()) as db_session:
             db_session.execute(text("SELECT 1"))
+            # Healthcheck требует уже применённую миграцию Sprint 2.
+            db_session.execute(text("SELECT id FROM callback_orders LIMIT 1"))
     except Exception:
         log.exception("Healthcheck: PostgreSQL недоступен")
         raise HTTPException(503, "Каталог: база данных недоступна")
