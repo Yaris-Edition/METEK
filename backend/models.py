@@ -53,14 +53,3 @@ class CatalogInfo(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     updated_at: Mapped[str] = mapped_column(String(40), nullable=False)
     source: Mapped[str] = mapped_column(String(255), nullable=False)
-
-
-class CallbackOrder(Base):
-    """Заявки клиентов сохраняются до SMTP; PII доступна только через защищённую админку."""
-    __tablename__ = 'callback_orders'
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    name: Mapped[str] = mapped_column(String(60), nullable=False)
-    phone: Mapped[str] = mapped_column(String(20), nullable=False)
-    created_at: Mapped[str] = mapped_column(String(40), nullable=False)
-    mail_status: Mapped[str] = mapped_column(String(16), nullable=False, default='pending')
-    mail_error: Mapped[str | None] = mapped_column(String(100), nullable=True)

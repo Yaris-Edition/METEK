@@ -34,7 +34,7 @@ HEAD = """<!DOCTYPE html>
 <meta name="description" content="{desc}">
 <link rel="icon" href="assets/favicon.ico" sizes="32x32">
 <link rel="icon" type="image/png" href="assets/favicon.png">
-<link rel="stylesheet" href="assets/style.css">
+<link rel="stylesheet" href="assets/style.css{css_version}">
 </head>
 <body>
 <div class="topbar">
@@ -87,9 +87,9 @@ FOOT = """<footer>
   </div>
 </footer>
 <script src="assets/site.js"></script>
-</body>
+{viewer}</body>
 </html>
-""".format(phone=PHONE, phone_href=PHONE_HREF, email=EMAIL, addr=ADDR)
+""".format(phone=PHONE, phone_href=PHONE_HREF, email=EMAIL, addr=ADDR, viewer="{viewer}")
 
 
 PREPS = r"(в|во|с|со|и|а|но|на|по|до|от|за|из|о|об|к|у|не|под|при|для|без|над|же|ли|бы)"
@@ -121,8 +121,13 @@ def page(fname, title, desc, body):
             cls=' class="active"' if f == fname or (fname in SERVICE_FILES and f == "uslugi.html") else "")
         for f, label in NAV
     )
+    viewer = '<script src="/assets/photos.js"></script>\n' if 'data-zoom' in body else ''
+    css_version = "?v=photos1" if "/assets/photos/" in body else ""
+    if fname in ("index.html", "proizvodstvo.html"):
+        css_version = "?v=photos3"
     html = HEAD.format(title=title, desc=desc, nav=nav,
-                       phone=PHONE, phone_href=PHONE_HREF, email=EMAIL) + body + FOOT
+                       css_version=css_version,
+                       phone=PHONE, phone_href=PHONE_HREF, email=EMAIL) + body + FOOT.replace("{viewer}", viewer)
     html = nbsp_preps(clean_urls(html))
     (SITE / fname).write_text(html, encoding="utf-8")
     print("wrote", fname)
@@ -152,6 +157,51 @@ SEARCH_FORM = """<form class="search" action="katalog.html" method="get" data-se
       <div class="sug" hidden></div>
     </form>"""
 
+# Размеры оригиналов резервируют место до загрузки. Названия файлов без пробелов.
+PHOTOS = {
+    "brackets": (1133, 825, "Кронштейны для наружного блока кондиционера"),
+    "bolts": (893, 600, "Анкерные болты с разными типами крепления"),
+    "anchors": (1428, 1071, "Анкерные группы в сборе"),
+    "foundation": (1920, 1080, "Фундаментные болты с резьбой и гайками"),
+    "washers": (1085, 1280, "Квадратные анкерные шайбы из стали"),
+    "armatura": (960, 1280, "Связки арматурных стержней на складе"),
+    "bending": (2000, 1333, "Гибка стального листа на прессе"),
+    "embedded": (960, 1280, "Стальные закладные детали"),
+    "ms": (1082, 1280, "Сварные закладные детали типа МС"),
+    "masonry": (1024, 472, "Закладные детали для кладки"),
+    "plates": (960, 1280, "Стальные пластины с зенкованными отверстиями"),
+    "welding": (1920, 1279, "Сварка металлоизделия в цехе"),
+    "piles": (1280, 1280, "Арматурный каркас буронабивной сваи"),
+    "laser": (972, 648, "Лазерный раскрой стального листа"),
+    "sheets": (1920, 1080, "Листовая сталь в пачках"),
+    "workshop": (721, 1280, "Металл для изготовления конструкций в цехе"),
+    "lighting": (1024, 577, "Стальные опоры освещения с фланцами"),
+    "supports": (1600, 910, "Металлические опоры для трубопроводов"),
+    "u-parts": (1024, 472, "Партия окрашенных П-образных деталей"),
+    "drilling": (1200, 788, "Сверление отверстия в стальной заготовке"),
+    "mesh": (960, 1280, "Сварная сетка в картах"),
+    "bars": (960, 1280, "Стальной прокат в бухтах"),
+    "structures": (1000, 618, "Сварные строительные металлоконструкции"),
+    "pipes": (1280, 802, "Пачки круглых и профильных труб"),
+    "sections": (1280, 960, "Стальные швеллеры и уголки"),
+}
+
+
+def photo(key, *, lead=False, zoom=False):
+    """Фотография для карточки или обложки, при необходимости со ссылкой на оригинал."""
+    width, height, alt = PHOTOS[key]
+    src = f"/assets/photos/{key}.jpg"
+    if not (SITE / src.lstrip("/")).is_file():
+        raise FileNotFoundError(f"Нет фотографии для страницы: {src}")
+    loading = 'fetchpriority="high"' if lead else 'loading="lazy"'
+    img = (f'<img src="{src}" width="{width}" height="{height}" '
+           f'alt="{alt}" {loading} decoding="async">')
+    if zoom:
+        return (f'<a class="photo photo-{key}" data-zoom href="{src}" '
+                f'aria-label="Увеличить фото — {alt}">{img}</a>')
+    return f'<div class="photo photo-{key}">{img}</div>'
+
+
 INDEX = f"""<div class="hero">
   <div class="wrap">
     <p class="kicker">Сочи · Краснодарский край</p>
@@ -167,13 +217,13 @@ INDEX = f"""<div class="hero">
         П-образные и Н-образные детали, анкерные болты и другое.</p>
     </div>
     {SEARCH_FORM}
-    <p class="popular">Популярное:
+    <div class="popular">Популярное:
       <a href="katalog.html#truba-profilnaya">Труба профильная</a>
       <a href="katalog.html?q=А500С">Арматура А500С</a>
       <a href="lazernaya-rezka.html">Лазерная резка</a>
       <a href="izgotovlenie-izdeliy.html">Анкерные шайбы</a>
       <a href="proizvodstvo.html">Свайные каркасы</a>
-    </p>
+    </div>
     <div class="facts">
       <div><b>до 30 мм</b><span>лазерная резка листа</span></div>
       <div><b>до 75 мм</b><span>сверление отверстий</span></div>
@@ -191,19 +241,19 @@ INDEX = f"""<div class="hero">
     </div>
     <div class="tiles">
       <a class="tile" href="katalog.html#list-g-k">
-        <div class="photo">фото — заменим</div>
+        {photo("sheets")}
         <h3>Лист</h3>
         <div class="chips"><span class="chip">горячекатаный</span><span class="chip">оцинкованный</span><span class="chip">ПВЛ</span><span class="chip">рифлёный</span><span class="chip">холоднокатаный</span></div>
         <span class="go">Цены и наличие →</span>
       </a>
       <a class="tile" href="katalog.html#truba-profilnaya">
-        <div class="photo">фото — заменим</div>
+        {photo("pipes")}
         <h3>Труба</h3>
         <div class="chips"><span class="chip">бесшовная</span><span class="chip">ВГП / ЭСВ</span><span class="chip">круглая</span><span class="chip">профильная</span></div>
         <span class="go">Цены и наличие →</span>
       </a>
       <a class="tile" href="katalog.html#armatura">
-        <div class="photo">фото — заменим</div>
+        {photo("armatura")}
         <h3>Арматура</h3>
         <div class="chips"><span class="chip">А1</span><span class="chip">А3</span><span class="chip">гладкая</span><span class="chip">рифлёная</span></div>
         <span class="go">Цены и наличие →</span>
@@ -214,25 +264,25 @@ INDEX = f"""<div class="hero">
         <span class="go">Запросить позицию →</span>
       </a>
       <a class="tile" href="katalog.html#dvutavr">
-        <div class="photo">фото — заменим</div>
+        {photo("sections")}
         <h3>Фасонный прокат</h3>
         <div class="chips"><span class="chip">двутавр</span><span class="chip">уголок</span><span class="chip">швеллер</span></div>
         <span class="go">Цены и наличие →</span>
       </a>
       <a class="tile" href="katalog.html?q=сетка">
-        <div class="photo">фото — заменим</div>
+        {photo("mesh")}
         <h3>Сетка сварная</h3>
         <div class="chips"><span class="chip">дорожная</span><span class="chip">кладочная</span></div>
         <span class="go">Цены и наличие →</span>
       </a>
       <a class="tile" href="proizvodstvo.html">
-        <div class="photo">фото — заменим</div>
+        {photo("embedded")}
         <h3>Закладные детали</h3>
         <div class="chips"><span class="chip">анкерные группы</span><span class="chip">анкерные шайбы</span><span class="chip">болт фундаментный</span><span class="chip">П-образные детали</span></div>
         <span class="go">Смотреть изделия →</span>
       </a>
       <a class="tile" href="katalog.html#kvadrat">
-        <div class="photo">фото — заменим</div>
+        {photo("bars")}
         <h3>Сортовой прокат</h3>
         <div class="chips"><span class="chip">квадрат</span><span class="chip">круг</span><span class="chip">полоса</span><span class="chip">шестигранник</span></div>
         <span class="go">Цены и наличие →</span>
@@ -244,12 +294,12 @@ INDEX = f"""<div class="hero">
 <section class="cards-dark">
   <div class="wrap">
     <div class="sec-head"><span class="tag">Производство</span><h2>Изготовление металлоизделий</h2></div>
-    <div class="cards">
-      <div class="card"><h3>Анкерные шайбы</h3><p>Толщина до 30&nbsp;мм, по чертежу и по образцу.</p><span class="ph">фото — заменим</span></div>
-      <div class="card"><h3>П-образные детали</h3><p>Детали под блок, серийно и штучно.</p><span class="ph">фото — заменим</span></div>
-      <div class="card"><h3>Н-образные детали</h3><p>По вашим размерам, с покраской.</p><span class="ph">фото — заменим</span></div>
-      <div class="card"><h3>Анкерные болты</h3><p>Тип 1–7 по ГОСТ 24379, с резьбой и гайками.</p><span class="ph">фото — заменим</span></div>
-      <div class="card"><h3>Изделия по чертежам</h3><p>Нестандартные металлоизделия по вашим DXF/DWG.</p><span class="ph">фото — заменим</span></div>
+    <div class="cards examples">
+      <div class="card">{photo("washers")}<h3>Анкерные шайбы</h3><p>Толщина до 30&nbsp;мм, по чертежу и по образцу.</p></div>
+      <div class="card">{photo("u-parts")}<h3>П-образные детали</h3><p>Детали под блок, серийно и штучно.</p></div>
+      <div class="card">{photo("ms")}<h3>Н-образные детали</h3><p>По вашим размерам, с покраской.</p></div>
+      <div class="card">{photo("bolts")}<h3>Анкерные болты</h3><p>Тип 1–7 по ГОСТ 24379, с резьбой и гайками.</p></div>
+      <div class="card">{photo("laser")}<h3>Изделия по чертежам</h3><p>Нестандартные металлоизделия по вашим DXF/DWG.</p></div>
     </div>
     <p class="price-note" style="color:#9aa39e">Все изделия — на странице <a href="proizvodstvo.html" style="color:#fff">Производство</a>.</p>
   </div>
@@ -259,11 +309,11 @@ INDEX = f"""<div class="hero">
   <div class="wrap">
     <div class="sec-head"><span class="tag">Услуги</span><h2>Обработка металла на своём производстве</h2></div>
     <div class="svc">
-      <article><h3>Лазерная резка</h3><ul><li>Листовой прокат до 30 мм</li><li>Работа по чертежам DXF/DWG</li></ul>
+      <article>{photo("laser")}<h3>Лазерная резка</h3><ul><li>Листовой прокат до 30 мм</li><li>Работа по чертежам DXF/DWG</li></ul>
         <p style="margin-top:10px"><a href="lazernaya-rezka.html">Подробнее об услуге →</a></p></article>
-      <article><h3>Гибка листового металла</h3><ul><li>Листогиб BEKE, длина гиба до 3,2 м</li><li>Сложные гибы по чертежу</li></ul>
+      <article>{photo("bending")}<h3>Гибка листового металла</h3><ul><li>Листогиб BEKE, длина гиба до 3,2 м</li><li>Сложные гибы по чертежу</li></ul>
         <p style="margin-top:10px"><a href="gibka.html">Подробнее об услуге →</a></p></article>
-      <article><h3>Металлоконструкции на заказ</h3><ul><li>Конструкции, площадки, лестницы</li><li>Закладные детали, анкерные группы</li></ul>
+      <article>{photo("workshop")}<h3>Металлоконструкции на заказ</h3><ul><li>Конструкции, площадки, лестницы</li><li>Закладные детали, анкерные группы</li></ul>
         <p style="margin-top:10px"><a href="metallokonstrukcii.html">Подробнее об услуге →</a></p></article>
     </div>
     <div class="price-cta">
@@ -303,37 +353,37 @@ KATALOG = page_head("Каталог проката", "Каталог метал�
 """
 
 USLUGI = page_head("Услуги", "Обработка металла на своём производстве",
-                   "Стоимость считаем по задаче. Пришлите чертёж или опишите деталь — перезвоним с расчётом.") + """
+                   "Стоимость считаем по задаче. Пришлите чертёж или опишите деталь — перезвоним с расчётом.") + f"""
 <section style="padding-top:44px">
   <div class="wrap">
     <div class="svc">
       <article>
+        {photo("laser")}
         <h3>Лазерная резка металла</h3>
-        <div class="photo">фото — заменим</div>
         <p style="font-size:14px;color:var(--muted)">Листовой прокат до 30 мм. Идеальные края, минимальные отходы, любые металлы, высокая скорость.</p>
         <a class="more" href="lazernaya-rezka.html">Подробнее об услуге →</a>
       </article>
       <article>
+        {photo("welding")}
         <h3>Изготовление металлоизделий</h3>
-        <div class="photo">фото — заменим</div>
         <p style="font-size:14px;color:var(--muted)">Анкерные шайбы, П-образные детали под блок, Н-образные детали — по чертежу и по образцу.</p>
         <a class="more" href="izgotovlenie-izdeliy.html">Подробнее об услуге →</a>
       </article>
       <article>
+        {photo("bending")}
         <h3>Гибка листового металла</h3>
-        <div class="photo">фото — заменим</div>
         <p style="font-size:14px;color:var(--muted)">Листогиб BEKE, длина гиба до 3,2 м. Сложные гибы по чертежу, точность углов и повторяемость серии.</p>
         <a class="more" href="gibka.html">Подробнее об услуге →</a>
       </article>
       <article>
+        {photo("workshop")}
         <h3>Металлоконструкции на заказ</h3>
-        <div class="photo">фото — заменим</div>
         <p style="font-size:14px;color:var(--muted)">Строительные конструкции, площадки, лестницы. Закладные детали и анкерные группы.</p>
         <a class="more" href="metallokonstrukcii.html">Подробнее об услуге →</a>
       </article>
       <article>
+        {photo("drilling")}
         <h3>Сверление отверстий</h3>
-        <div class="photo">фото — заменим</div>
         <p style="font-size:14px;color:var(--muted)">Диаметр до 75 мм. Сверлильный станок, серийные партии, работа по чертежу.</p>
         <a class="more" href="sverlenie.html">Подробнее об услуге →</a>
       </article>
@@ -385,10 +435,11 @@ METAL_CLOUD = """<section>
 </section>"""
 
 
-def service_page(h1, sub, facts, about_title, about_html, faq, do, do_sub):
+def service_page(image, h1, sub, facts, about_title, about_html, faq, do, do_sub):
     facts_html = "".join(f"<div><b>{b}</b><span>{s}</span></div>" for b, s in facts)
     faq_html = "".join(f"<details><summary>{q}</summary><p>{a}</p></details>" for q, a in faq)
-    return f"""<div class="page-head">
+    return f"""<div class="page-head photo-head">
+  {photo(image, lead=True)}
   <div class="wrap">
     <p class="crumbs"><a href="index.html">Главная</a> / <a href="uslugi.html">Услуги</a> / {h1}</p>
     <h1>{h1}</h1>
@@ -416,7 +467,7 @@ def service_page(h1, sub, facts, about_title, about_html, faq, do, do_sub):
 
 SERVICES = {
     "lazernaya-rezka.html": dict(
-        title="Лазерная резка металла в Сочи — МЕТЭК Сочи",
+        image="laser", title="Лазерная резка металла в Сочи — МЕТЭК Сочи",
         desc="Лазерная резка листового проката до 30 мм в Сочи. Работа по чертежам DXF/DWG, от одной детали. Расчёт по заявке.",
         h1="Лазерная резка металла",
         sub="Режем листовой прокат до 30 мм по вашим чертежам. Чистая кромка, минимум отходов, от одной детали.",
@@ -439,7 +490,7 @@ SERVICES = {
         ],
     ),
     "izgotovlenie-izdeliy.html": dict(
-        title="Изготовление металлоизделий в Сочи — МЕТЭК Сочи",
+        image="welding", title="Изготовление металлоизделий в Сочи — МЕТЭК Сочи",
         desc="Изготовление металлоизделий в Сочи: анкерные шайбы, П-образные детали под блок, Н-образные детали. По чертежу и образцу.",
         h1="Изготовление металлоизделий",
         sub="Анкерные шайбы, П-образные детали под блок, Н-образные детали. По чертежу и по образцу, серийно и штучно.",
@@ -459,7 +510,7 @@ SERVICES = {
         ],
     ),
     "gibka.html": dict(
-        title="Гибка листового металла в Сочи — МЕТЭК Сочи",
+        image="bending", title="Гибка листового металла в Сочи — МЕТЭК Сочи",
         desc="Гибка листового металла в Сочи на листогибе BEKE: длина гиба до 3,2 м, сложные гибы по чертежу, повторяемость серии.",
         h1="Гибка листового металла",
         sub="Листогиб BEKE с длиной гиба до 3,2 м. Сложные гибы по чертежу, точность углов и повторяемость серии.",
@@ -480,7 +531,7 @@ SERVICES = {
         ],
     ),
     "metallokonstrukcii.html": dict(
-        title="Металлоконструкции на заказ в Сочи — МЕТЭК Сочи",
+        image="workshop", title="Металлоконструкции на заказ в Сочи — МЕТЭК Сочи",
         desc="Металлоконструкции на заказ в Сочи: строительные конструкции, площадки, лестницы, закладные детали, анкерные группы.",
         h1="Металлоконструкции на заказ",
         sub="Строительные конструкции, площадки, лестницы. Закладные детали и анкерные группы под ваш проект.",
@@ -501,7 +552,7 @@ SERVICES = {
         ],
     ),
     "sverlenie.html": dict(
-        title="Сверление отверстий в металле до 75 мм в Сочи — МЕТЭК Сочи",
+        image="drilling", title="Сверление отверстий в металле до 75 мм в Сочи — МЕТЭК Сочи",
         desc="Сверление отверстий в металлопрокате до 75 мм в Сочи. Сверлильный станок, серийные партии, работа по чертежу.",
         h1="Сверление отверстий",
         sub="Сверлим отверстия диаметром до 75 мм в листе и прокате. Серийные партии на сверлильном станке.",
@@ -523,25 +574,25 @@ SERVICES = {
 SERVICE_FILES = set(SERVICES.keys())
 
 PROD_TILES = [
-    ("Строительные металлоконструкции", "Колонны, балки, фермы, связи. Сварка по ГОСТ, разработка КМД."),
-    ("Закладные детали", "По сериям и чертежам заказчика, с антикоррозийной обработкой."),
-    ("Опоры трубопровода", "Неподвижные и скользящие опоры под любые диаметры труб."),
-    ("Анкерные (фундаментные) болты", "Тип 1–7 по ГОСТ 24379, с резьбой и гайками в комплекте."),
-    ("Анкерные группы", "Болтовые группы в сборе под опоры и оборудование."),
-    ("Закладные канализационные тип МС", "Изделия типа МС для колодцев и камер."),
-    ("Зенкованные пластины", "Пластины с зенковкой под крепёж, лазерный раскрой."),
-    ("Каркасы буронабивных свай", "Арматурные каркасы под сваи любого диаметра и длины."),
-    ("Изделия по чертежам", "Нестандартные металлоизделия по вашим DXF/DWG."),
-    ("Опоры освещения", "Гранёные и трубчатые опоры с закладными под фундамент."),
-    ("Закладные МС для кирпичной кладки и газоблока", "Гибкие связи и закладные под кладку."),
-    ("Кронштейны крепления кондиционера", "Усиленные кронштейны под любые типоразмеры блоков."),
+    ("Строительные металлоконструкции", "Колонны, балки, фермы, связи. Сварка по ГОСТ, разработка КМД.", "structures"),
+    ("Закладные детали", "По сериям и чертежам заказчика, с антикоррозийной обработкой.", "embedded"),
+    ("Опоры трубопровода", "Неподвижные и скользящие опоры под любые диаметры труб.", "supports"),
+    ("Анкерные (фундаментные) болты", "Тип 1–7 по ГОСТ 24379, с резьбой и гайками в комплекте.", "foundation"),
+    ("Анкерные группы", "Болтовые группы в сборе под опоры и оборудование.", "anchors"),
+    ("Закладные канализационные тип МС", "Изделия типа МС для колодцев и камер.", "ms"),
+    ("Зенкованные пластины", "Пластины с зенковкой под крепёж, лазерный раскрой.", "plates"),
+    ("Каркасы буронабивных свай", "Арматурные каркасы под сваи любого диаметра и длины.", "piles"),
+    ("Изделия по чертежам", "Нестандартные металлоизделия по вашим DXF/DWG.", "welding"),
+    ("Опоры освещения", "Гранёные и трубчатые опоры с закладными под фундамент.", "lighting"),
+    ("Закладные МС для кирпичной кладки и газоблока", "Гибкие связи и закладные под кладку.", "masonry"),
+    ("Кронштейны крепления кондиционера", "Усиленные кронштейны под любые типоразмеры блоков.", "brackets"),
 ]
 _prod_tiles_html = "\n".join(
-    f"""      <a class="tile" href="kontakty.html#zvonok">
-        <div class="photo">фото — заменим</div>
+    f"""      <article class="tile product">
+        {photo(key)}
         <h3>{t}</h3><p>{d}</p>
-        <span class="go">Рассчитать изделие →</span>
-      </a>""" for t, d in sorted(PROD_TILES, key=lambda x: x[0].lower()))
+        <a class="go" href="kontakty.html#zvonok" aria-label="Рассчитать изделие — {t}">Рассчитать изделие →</a>
+      </article>""" for t, d, key in sorted(PROD_TILES, key=lambda x: x[0].lower()))
 
 PROIZVODSTVO = page_head("Производство", "Что мы изготавливаем",
                          "Собственная площадка в Сочи. Изделия по чертежу и образцу — серийно и штучно.") + f"""
@@ -619,8 +670,8 @@ KONTAKTY = page_head("Контакты", "Контакты",
         <span class="tag">Заявка</span>
         <h2>Оставьте заявку для обратного звонка</h2>
       </div>
-      <p style="color:var(--muted);max-width:46ch">Данные с формы уходят менеджеру на почту —
-         он перезвонит, поможет подобрать позиции и посчитает стоимость.</p>
+      <p style="color:var(--muted);max-width:46ch">Заявка сохраняется в системе, менеджер получает уведомление по почте при её доступности.
+         Он перезвонит, поможет подобрать позиции и посчитает стоимость.</p>
     </div>
     <form id="callForm" novalidate>
       <div>
@@ -756,7 +807,7 @@ page("uslugi.html", "Услуги металлообработки в Сочи �
      "Обработка металла на своём производстве в Сочи: лазерная резка до 30 мм, гибка до 3,2 м, сверление до 75 мм, металлоконструкции.", USLUGI)
 for fname, s in SERVICES.items():
     page(fname, s["title"], s["desc"],
-         service_page(s["h1"], s["sub"], s["facts"], s["about_title"], s["about_html"], s["faq"], s["do"], s["do_sub"]))
+         service_page(s["image"], s["h1"], s["sub"], s["facts"], s["about_title"], s["about_html"], s["faq"], s["do"], s["do_sub"]))
 page("proizvodstvo.html", "Производство металлоизделий в Сочи — МЕТЭК Сочи",
      "Изготовление металлоизделий в Сочи: металлоконструкции, закладные, анкерные болты и группы, опоры, каркасы свай.", PROIZVODSTVO)
 page("otzyvy.html", "Отзывы клиентов — МЕТЭК Сочи",

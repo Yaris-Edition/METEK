@@ -1,7 +1,18 @@
 {% extends "base.html" %}
 {% block title %}{% if selected %}{{ selected.name }} — {% endif %}Каталог металлопроката | МЕТЭК Сочи{% endblock %}
 {% block content %}
-<div class="page-head">
+{% set covers = {
+    'armatura': 'armatura', 'kvadrat': 'bars', 'polosa': 'bars',
+    'dvutavr': 'sections', 'ugolok': 'sections', 'shveller': 'sections',
+    'truba-vgp': 'pipes', 'truba-oc': 'pipes', 'truba-profilnaya': 'pipes', 'truba-elsv': 'pipes',
+    'list-g-k': 'sheets', 'list-oc': 'sheets', 'list-pvl': 'sheets',
+    'list-riflenyy': 'sheets', 'list-hk': 'sheets', 'setka': 'mesh'
+} %}
+{% set cover = covers.get(selected.slug) if selected and not query else none %}
+<div class="page-head photo-head">
+  <div class="photo photo-{{ cover or 'workshop' }}">
+    <img alt="" src="/assets/photos/{{ cover or 'workshop' }}.jpg" fetchpriority="high">
+  </div>
   <div class="wrap">
     <p class="crumbs"><a href="/">Главная</a> / Каталог проката</p>
     <h1>Каталог металлопроката в Сочи</h1>
