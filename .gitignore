@@ -1,5 +1,4 @@
-
-# Environment and secrets
+# Secrets and local config
 backend/config.env
 .env
 .env.*
@@ -7,12 +6,10 @@ backend/config.env
 !*.env.example
 backend/data/totp-qr.png
 
-# Virtual environments
+# Python
 .venv/
 venv/
 backend/venv/
-
-# Python cache and testing
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -21,25 +18,23 @@ __pycache__/
 .coverage
 htmlcov/
 
-# Uploaded files and backups
+# Runtime data and private backups
 backend/data/incoming/
 backend/data/backups/
 backend/data/orders.json
-
-# Local databases
 *.sqlite
 *.sqlite3
 *.sqlite-journal
 *.sqlite3-journal
 *.db
-
-# Logs and temporary files
+*.dump
+*.backup
 *.log
 logs/
 *.tmp
 *.bak
 
-# IDE and OS files
+# IDE and OS
 .idea/
 .vscode/
 .DS_Store
