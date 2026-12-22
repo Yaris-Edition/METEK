@@ -101,3 +101,29 @@ def test_empty_db_has_explanatory_page(state):
     r = client.get('/katalog')
     assert r.status_code == 200
     assert 'Каталог пока не загружен' in r.text
+
+
+def test_catalog_fragment(state):
+    engine, client = state
+    fill(engine)
+    headers = {'X-Catalog-Fragment': '1'}
+    result = client.get('/katalog/list', headers=headers)
+    assert result.status_code == 200 and '<header>' not in result.text
+    assert 'Лист 4 мм' in result.text and 'Арматура А500С' not in result.text
+    assert 'X-Catalog-Fragment' in result.headers['vary']
+    assert '<header>' in client.get('/katalog/list').text
+    malicious = client.get('/katalog', params={'q': '<script>'}, headers=headers)
+    assert '&lt;script&gt;' in malicious.text and '<script>' not in malicious.text
+
+
+def test_catalog_group_links(state):
+    engine, client = state
+    fill(engine)
+    url = '/katalog?group=list&group=armatura&group=list'
+    for headers in ({}, {'X-Catalog-Fragment': '1'}):
+        response = client.get(url, headers=headers)
+        assert response.status_code == 200
+        assert response.text.count('Лист 4 мм') == 1
+        assert response.text.count('aria-current="true"') == 2
+        assert 'Арматура А500С 10' in response.text
+    assert client.get('/katalog?group=unknown').status_code == 404

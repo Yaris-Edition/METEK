@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}{{ catalog_title }}{% endblock %}
+{% block content %}
+<div class="page-head photo-head">
+  <div class="photo photo-{{ cover or 'workshop' }}">
+    <img alt="" src="/assets/photos/{{ cover or 'workshop' }}.jpg" fetchpriority="high">
+  </div>
+  <div class="wrap">
+    <p class="crumbs"><a href="/">Главная</a> / Каталог проката</p>
+    <h1>Каталог металлопроката в Сочи</h1>
+    <p>Широкий ассортимент металлопроката в наличии и под заказ.<br>Цены за тонну с НДС — обновляются вместе с прайсом склада.</p>
+  </div>
+</div>
+
+<section id="katalog" style="padding-top:40px">
+  <div class="wrap">
+    <div style="margin-bottom:26px"><form class="search" action="/katalog" method="get" data-search>
+      <input name="q" value="{{ query }}" placeholder="Поиск по каталогу: труба, арматура, лист..." autocomplete="off"
+             aria-label="Поиск по каталогу" maxlength="80">
+      <button class="btn" type="submit">Найти</button>
+      <div class="sug" hidden></div>
+    </form></div>
+    <div class="sec-head">
+      <span class="tag">Прайс-лист</span>
+      <h2>Цены <em>со склада в Сочи</em></h2>
+      <span class="stamp" id="priceStamp"><span class="dot"></span><span id="stampText">{% if catalog_info and catalog_info.updated_at %}Прайс от {{ catalog_info.updated_at[:10] }}{% else %}Прайс пока не загружен{% endif %}</span></span>
+    </div>
+    <div id="catalogOptions" hidden style="margin-bottom:14px">
+      <label><input type="checkbox" id="catalogMulti"> Выбрать несколько категорий</label>
+      <a href="/katalog" id="catalogReset" style="margin-left:12px">Сбросить</a>
+    </div>
+    <div role="status" id="catalogStatus" style="position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden"></div>
+    {% include "catalog_results.html" %}
+    <p class="price-note" id="priceNote">Цены за тонну с НДС. Позиции «уточняйте у менеджера» посчитаем по телефону. Резка в размер и доставка — по согласованию.</p>
+    <div class="price-cta">
+      <a class="btn" href="/kontakty#zvonok">Запросить расчёт</a>
+      <a class="btn ghost" href="tel:+78622910033">+7 (862) 291-00-33</a>
+    </div>
+  </div>
+</section>
+<script defer src="/assets/catalog-nav.js?v=1"></script>
+{% endblock %}

@@ -30,8 +30,18 @@ CATALOG_CSP = (
 )
 
 
-def page(request: Request, session: Session, selected: Category | None, query: str = ''):
-    cats = list_categories(session)
+COVERS = {
+    'armatura': 'armatura', 'kvadrat': 'bars', 'polosa': 'bars',
+    'dvutavr': 'sections', 'ugolok': 'sections', 'shveller': 'sections',
+    'truba-vgp': 'pipes', 'truba-oc': 'pipes', 'truba-profilnaya': 'pipes', 'truba-elsv': 'pipes',
+    'list-g-k': 'sheets', 'list-oc': 'sheets', 'list-pvl': 'sheets',
+    'list-riflenyy': 'sheets', 'list-hk': 'sheets', 'setka': 'mesh'
+}
+
+
+def page(request: Request, session: Session, cats: list[Category], active: list[Category],
+         query: str = '', multi: bool = False):
+    selected = active[0] if len(active) == 1 else None
     if query:
         # Unicode casefold позволяет одинаково искать «Лист»/«лист» в PG и тестовой SQLite.
         tokens = query.casefold().split()
@@ -40,31 +50,47 @@ def page(request: Request, session: Session, selected: Category | None, query: s
                 and_(*(Product.name_search.contains(t, autoescape=True) for t in tokens))
             ).order_by(Category.sort_order, Product.sort_order, Product.id)
         ).all()
-    elif selected is not None:
+    elif active:
         rows = session.execute(select(Product, Category).join(Category)
-                               .where(Product.category_id == selected.id)
-                               .order_by(Product.sort_order, Product.id)).all()
+                               .where(Product.category_id.in_([cat.id for cat in active]))
+                               .order_by(Category.sort_order, Category.id, Product.sort_order, Product.id)).all()
     else:
         rows = []
     info = get_catalog_info(session)
-    return templates.TemplateResponse(request, 'catalog.html', {
-        'categories': cats, 'selected': selected, 'rows': rows,
-        'query': query, 'catalog_info': info,
-    }, headers={'Content-Security-Policy': CATALOG_CSP, 'Cache-Control': 'no-store'})
+    fragment = request.headers.get('X-Catalog-Fragment') == '1'
+    template = 'catalog_results.html' if fragment else 'catalog.html'
+    title = (selected.name + ' — ' if selected else '') + 'Каталог металлопроката | МЕТЭК Сочи'
+    return templates.TemplateResponse(request, template, {
+        'categories': cats, 'active_slugs': {cat.slug for cat in active}, 'rows': rows,
+        'query': query, 'catalog_info': info, 'multi': multi, 'catalog_title': title,
+        'cover': COVERS.get(selected.slug, 'workshop') if selected else 'workshop',
+    }, headers={'Content-Security-Policy': CATALOG_CSP, 'Cache-Control': 'no-store',
+                'Vary': 'X-Catalog-Fragment'})
 
 
 @router.get('/katalog', include_in_schema=False)
-def catalog_main(request: Request, q: str = Query('', max_length=80), db: Session = Depends(get_db)):
+def catalog_main(request: Request, q: str = Query('', max_length=80),
+                 group: list[str] | None = Query(None), db: Session = Depends(get_db)):
     cats = list_categories(db)
-    return page(request, db, cats[0] if cats else None, q.strip())
+    query = q.strip()
+    if query:
+        return page(request, db, cats, [], query)
+    if group:
+        requested = set(group)
+        active = [cat for cat in cats if cat.slug in requested]
+        if len(active) != len(requested):
+            raise HTTPException(status_code=404, detail='Категория не найдена')
+        return page(request, db, cats, active, multi=True)
+    return page(request, db, cats, cats[:1])
 
 
 @router.get('/katalog/{slug}', include_in_schema=False)
 def catalog_category(request: Request, slug: str, db: Session = Depends(get_db)):
-    category = db.scalar(select(Category).where(Category.slug == slug))
-    if category is None:
+    cats = list_categories(db)
+    active = [cat for cat in cats if cat.slug == slug]
+    if not active:
         raise HTTPException(status_code=404, detail='Категория не найдена')
-    return page(request, db, category)
+    return page(request, db, cats, active)
 
 
 @router.get('/api/catalog-data', include_in_schema=False)

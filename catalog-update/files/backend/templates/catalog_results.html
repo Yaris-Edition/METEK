@@ -1,0 +1,25 @@
+<div id="catalogResults" data-query="{{ query }}" data-title="{{ catalog_title }}" data-cover="{{ cover }}" data-stamp="{{ catalog_info.updated_at[:10] if catalog_info and catalog_info.updated_at else '' }}" data-count="{{ rows|length }}" data-multi="{{ 1 if multi else 0 }}">
+    {% if query %}
+    <div class="search-info" id="searchInfo">Найдено <b>{{ rows|length }}</b> позиций по запросу «<b>{{ query }}</b>» · <a href="/katalog">Сбросить поиск</a></div>
+    {% endif %}
+    <div class="gtabs" id="serverGroupTabs" aria-label="Виды металлопроката">
+      {% for category in categories %}
+      <a href="/katalog/{{ category.slug }}" class="{{ 'active' if category.slug in active_slugs else '' }}" {% if category.slug in active_slugs %}aria-current="true"{% endif %}>{{ category.name }}</a>
+      {% endfor %}
+    </div>
+    <div class="table-scroll" data-server-catalog="true">
+    <table class="price-table" aria-describedby="priceNote">
+      <thead><tr><th scope="col">Наименование</th><th scope="col" style="text-align:right">Цена, ₽/т</th></tr></thead>
+      <tbody id="serverPriceBody">
+        {% for product, category in rows %}
+        <tr>
+          <td>{{ product.name }}{% if query or active_slugs|length > 1 %} <span style="color:var(--muted);font-size:12px">· {{ category.name }}</span>{% endif %}</td>
+          <td class="price{{ ' na' if product.price is none else '' }}">{{ product.price|rub }}{% if product.price is not none and product.unit != 'т' %}/{{ product.unit }}{% endif %}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="2">{% if query %}Ничего не найдено — <a href="/kontakty#zvonok">запросите позицию</a>.{% elif not categories %}Каталог пока не загружен.{% else %}В категории пока нет товаров.{% endif %}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    </div>
+</div>
